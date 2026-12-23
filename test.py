@@ -1,6 +1,10 @@
-from process import profile, load_data
+from process import load_data
+from transform import Step, apply_step
 
-with open("tobi.csv", "rb") as f:
+with open("test.csv", "rb") as f:
     df = load_data(f, "test.csv")
-print(profile(df))
-print("Duplicates:", df.duplicated().sum())
+
+df = apply_step(df, Step(op="drop_duplicates"))
+df = apply_step(df, Step(op="convert_type", column="age", to="number"))
+print(df)
+print(df.dtypes)

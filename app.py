@@ -1,5 +1,8 @@
 import streamlit as st
 from process import load_data, profile
+from transform import apply_step
+from planner import make_plan
+from auto import run_auto
 
 st.title("VENT ANALYST COMPANION", text_alignment="center")
 
@@ -8,7 +11,13 @@ if file is None:
     st.info("Upload a file to start.")
     st.stop()
 
-df = load_data(file, file.name)
+state = st.session_state
+if state.get("file_id") != file.file_id:
+    state.file_id = file.file_id
+    state.versions = [load_data(file, file.name)]
+    state.pending = None
+    state.report = None
+df = state.versions[-1]
 
 st.subheader("Preview")
 st.dataframe(df.head(50))
@@ -16,3 +25,54 @@ st.dataframe(df.head(50))
 st.subheader("Column profile")
 st.dataframe(profile(df), hide_index=True)
 st.write("Duplicate rows:", int(df.duplicated().sum()))
+
+mode = st.radio("Mode", ["Auto", "Manual"], horizontal=True)
+
+if mode == "Auto":
+    goal = st.text_input("What is your goal?")
+    if st.button("Clean automatically") and goal:
+        try:
+            with st.spinner("Cleaning..."):
+                result, state.report = run_auto(df, goal)
+            state.versions.append(result)
+            state.pending = None
+            st.rerun()
+        except Exception as error:
+            st.error(f"Something went wrong: {error}")
+    for line in state.get("report") or []:
+        st.write(line)
+else:
+    st.subheader("Clean with a prompt")
+    request = st.text_input("What should change?")
+
+    if st.button("Preview") and request:
+        state.pending = None
+        try:
+            with st.spinner("Planning..."):
+                plan = make_plan(request, df.dtypes.astype(str).to_dict())
+            result = df
+            for step in plan.steps:
+                result = apply_step(result, step)
+            if plan.steps:
+                state.pending = (plan.steps, result)
+            else:
+                st.warning("I can't do that with the available operations.")
+        except Exception as error:
+            st.error(f"Something went wrong: {error}")
+
+    if state.pending:
+        steps, result = state.pending
+        for step in steps:
+            st.write(step.model_dump(exclude_none=True))
+        st.write(f"Rows: {len(df)} → {len(result)}, columns: {df.shape[1]} → {result.shape[1]}")
+        st.dataframe(result.head(50))
+        if st.button("Apply"):
+            state.versions.append(result)
+            state.pending = None
+            st.rerun()
+
+if len(state.versions) > 1 and st.button("Undo"):
+    state.versions.pop()
+    state.pending = None
+    state.report = None
+    st.rerun()
