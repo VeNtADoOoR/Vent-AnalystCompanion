@@ -1,5 +1,5 @@
 Product ID,Product Category,Product Subcategory,Product Name,Product Description,Product Price,Product Weight,Product Size,Order ID,Customer ID,Order Date,Order Status,Order Quantity,Order Total,Payment Method
-1001,Mountain Bikes,Cross Country,TrailBlazer 1000,Lightweight and versatile,"$1,200.00 ",25,M,2001,3001,3/1/2023,Shipped,2,"$2,400.00 ",Credit Card
+1001,   Mountain Bikes,Cross Country,TrailBlazer 1000,Lightweight and versatile,"$1,200.00 ",25,M,2001,3001,3/1/2023,Shipped,2,"$2,400.00 ",Credit Card
 1002,Mountain Bikes,Cross Country,TrailBlazer 2000,High-performance mountain bike,"$1,500.00 ",22,L,2002,3002,3/2/2023,Processing,1,"$1,500.00 ",PayPal
 1003,Road Bikes,Racing,SpeedMaster 1000,Agile and aerodynamic road bike,"$1,800.00 ",18,S,2003,3003,3/3/2023,Cancelled,3,"$5,400.00 ",Credit Card
 1004,Road Bikes,Racing,SpeedMaster 2000,Premium racing road bike,"$2,100.00 ",16,L,2004,3004,3/4/2023,Shipped,1,"$2,100.00 ",Credit Card

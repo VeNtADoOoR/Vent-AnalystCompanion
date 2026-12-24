@@ -1,7 +1,7 @@
 from process import load_data
 from transform import Step, apply_step
 
-with open("test.csv", "rb") as f:
+with open("tobi.csv", "rb") as f:
     df = load_data(f, "test.csv")
 
 df = apply_step(df, Step(op="drop_duplicates"))
