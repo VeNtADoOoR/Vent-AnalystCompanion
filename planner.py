@@ -1,4 +1,5 @@
 import json
+import re
 from openai import OpenAI
 from pydantic import BaseModel
 from transform import Step
@@ -9,9 +10,9 @@ MODEL = "qwen3:8b"
 class Plan(BaseModel):
     steps: list[Step]
 
-def plan_schema(columns=None) -> dict:
+def plan_schema() -> dict:
     """List the fields each operation needs, so the model can't leave one out."""
-    column = {"column": {"enum": list(columns)} if columns else {"type": "string"}}
+    column = {"column": {"type": "string"}}
     value = {"type": ["number", "string"]}
     flag = {"type": "boolean"}
 
@@ -31,6 +32,7 @@ def plan_schema(columns=None) -> dict:
         step("filter_rows", {**column, "operator": {"enum": ["==", "!=", ">", ">=", "<", "<="]},
                              "value": value}),
         step("drop_columns", column),
+        step("drop_columns", {"name_contains": {"type": "string"}}),
         step("rename", {**column, "new_name": {"type": "string"}}),
         step("sort", {**column, "ascending": flag}),
         step("trim_text", column),
@@ -42,10 +44,10 @@ def plan_schema(columns=None) -> dict:
             "properties": {"steps": {"type": "array", "items": {"anyOf": steps}}}}
 
 def make_plan(prompt: str, columns: dict) -> Plan:
-    # Column names are listed once in the prompt, to fit wide tables in the model's context
+    schema = plan_schema()
     instructions = (
         "You plan data cleaning. Reply with JSON only, matching this schema: "
-        f"{json.dumps(plan_schema())} "
+        f"{json.dumps(schema)} "
         f"Columns and types: {json.dumps(columns)} "
         "filter_rows KEEPS matching rows, so to remove rows use the opposite condition. "
         'convert_type needs to="number" or to="date". Currency symbols and thousands '
@@ -57,11 +59,17 @@ def make_plan(prompt: str, columns: dict) -> Plan:
         "cap_outliers limits extreme numbers. "
         "fill_missing with method value needs value; forward copies the row above. "
         "To change several columns, use one step for each column. "
+        "To drop a group of columns that share a word in their name, use a single drop_columns "
+        "step with name_contains; to drop specific columns, use column. "
+        "Use the column names listed above. If the request names a column that is not listed, "
+        "use that name as written, never a different column. "
         "Only include steps the request asks for, and only filter on values it mentions. "
         'Example: "Change red to blue in color" gives {"steps": [{"op": "replace_value", '
         '"column": "color", "old_value": "red", "value": "blue"}]}. '
         'Example: "Remove rows with color red" gives {"steps": [{"op": "filter_rows", '
         '"column": "color", "operator": "!=", "value": "red"}]}. '
+        'Example: "Remove all the columns named temp" gives {"steps": [{"op": "drop_columns", '
+        '"name_contains": "temp"}]}. '
     )
     reply = client.chat.completions.create(
         model=MODEL,
@@ -70,11 +78,68 @@ def make_plan(prompt: str, columns: dict) -> Plan:
             {"role": "user", "content": prompt},
         ],
         response_format={"type": "json_schema", "json_schema": {
-            "name": "plan", "schema": plan_schema(columns)}},
+            "name": "plan", "schema": schema}},
         temperature=0,
         reasoning_effort="none",
     )
-    return Plan.model_validate_json(reply.choices[0].message.content)
+    steps = expand_steps(json.loads(reply.choices[0].message.content)["steps"], columns)
+    plan = Plan(steps=steps)
+    for step in plan.steps:
+        step.column = match_column(step.column, columns)
+    return plan
+
+def expand_steps(steps: list[dict], columns) -> list[dict]:
+    """Turn "drop columns containing X" into one step per matching column."""
+    expanded = []
+    for step in steps:
+        text = step.pop("name_contains", None)
+        if text is None:
+            expanded.append(step)
+            continue
+        found = columns_containing(text, columns)
+        if not found:
+            raise ValueError(f"There is no column with '{text}' in its name, so nothing was changed.")
+        expanded += [{"op": "drop_columns", "column": name} for name in found]
+    return expanded
+
+def columns_containing(text, columns):
+    """Prefer whole words, so "id" finds "Order ID" and not "Paid"."""
+    text = text.strip().lower()
+    if not text:
+        return []
+    whole = rf"(?<![^\W\d_]){re.escape(text)}(?![^\W\d_])"
+    return ([c for c in columns if re.search(whole, c.lower())]
+            or [c for c in columns if text in c.lower()])
+
+def match_column(name, columns):
+    """Accept a column written with different capitals or outer spaces."""
+    if name is None or name in columns:
+        return name
+    same = [c for c in columns if c.strip().lower() == name.strip().lower()]
+    return same[0] if len(same) == 1 else name
+
+def plan_warnings(prompt: str, steps: list[Step], columns=()) -> list[str]:
+    """Point out removed columns the request doesn't mention, and similar ones left behind."""
+    def words(text):
+        return set(re.findall(r"[^\W_]+", text.lower()))
+
+    asked = words(prompt)
+    dropped = [s.column for s in steps if s.op == "drop_columns"
+               and s.column.lower() not in prompt.lower()]
+    unasked = [name for name in dropped if not words(name) & asked]
+    # "Unnamed: 13" only partly matches the request "unnamed", so "Unnamed: 14" should go too
+    partial = [words(name) & asked for name in dropped
+               if words(name) & asked and not words(name) <= asked]
+    kept = [c for c in columns if c not in {s.column for s in steps if s.op == "drop_columns"}
+            and any(shared <= words(c) for shared in partial)]
+    warnings = []
+    for names, message in [
+        (unasked, "Your request doesn't mention these columns, but they would be removed: "),
+        (kept, "These columns have similar names but would be kept: "),
+    ]:
+        if names:
+            warnings.append(message + ", ".join(f"`{name}`" for name in names))
+    return warnings
 
 if __name__ == "__main__":
     columns = {"name": "str", "age": "str", "city": "str"}

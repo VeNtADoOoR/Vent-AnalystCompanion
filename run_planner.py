@@ -3,7 +3,7 @@ from transform import apply_step, step_warnings
 from planner import make_plan
 
 with open("tobi.csv", "rb") as f:
-    df = load_data(f, "test.csv")
+    df = load_data(f, "tobi.csv")
 
 columns = df.dtypes.astype(str).to_dict()
 request = input("What should I do? ")

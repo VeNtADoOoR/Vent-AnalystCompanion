@@ -6,7 +6,8 @@ import pandas as pd
 
 import auto
 from convert import parse_date, parse_number
-from planner import Plan, plan_schema
+from planner import (Plan, columns_containing, expand_steps, match_column, plan_schema,
+                     plan_warnings)
 from process import load_data
 from transform import Step, apply_step, step_warnings
 
@@ -111,11 +112,46 @@ class ManualOperationTests(unittest.TestCase):
                     self.assertEqual(replaced[1:], list(values[1:]))
 
     def test_model_must_give_required_fields(self):
-        variants = plan_schema(["x"])["properties"]["steps"]["items"]["anyOf"]
+        variants = plan_schema()["properties"]["steps"]["items"]["anyOf"]
         required = {v["properties"]["op"]["const"]: v["required"] for v in variants}
         self.assertEqual(set(required), set(Step.model_fields["op"].annotation.__args__))
         self.assertEqual(required["filter_rows"], ["op", "column", "operator", "value"])
         self.assertEqual(required["replace_value"], ["op", "column", "old_value", "value"])
+
+    def test_missing_column_is_rejected(self):
+        self.assertEqual(plan_schema()["properties"]["steps"]["items"]["anyOf"][4]
+                         ["properties"]["column"], {"type": "string"})
+        with self.assertRaisesRegex(ValueError, "no column named 'Unnamed'"):
+            apply_step(pd.DataFrame({"City": ["Rabat"]}), Step(op="drop_columns", column="Unnamed"))
+
+    def test_column_case_is_forgiven_but_not_guessed(self):
+        self.assertEqual(match_column("city", ["City", "State"]), "City")
+        self.assertEqual(match_column("Unnamed", ["City", "Unnamed: 0"]), "Unnamed")
+
+    def test_warns_about_removals_not_mentioned(self):
+        def warn(prompt, *names):
+            return plan_warnings(prompt, [Step(op="drop_columns", column=n) for n in names])
+        self.assertIn("`City`", warn("Remove columns named 'Unnamed'", "City", "Unnamed: 0")[0])
+        self.assertEqual(warn("Remove columns named 'Unnamed'", "Unnamed: 0", "Unnamed: 1"), [])
+        self.assertEqual(warn("drop city and order_date", "City", "Order Date"), [])
+
+    def test_group_of_columns_is_found_by_code(self):
+        unnamed = [f"Unnamed: {i}" for i in range(50)]
+        steps = expand_steps([{"op": "drop_columns", "name_contains": "unnamed"}], ["City", *unnamed])
+        self.assertEqual([s["column"] for s in steps], unnamed)
+        self.assertEqual(columns_containing("id", ["Order ID", "order_id", "Paid"]),
+                         ["Order ID", "order_id"])
+        self.assertEqual(columns_containing("temp", ["temperature", "City"]), ["temperature"])
+        for missing in ("Unnamed", ""):
+            with self.assertRaises(ValueError):
+                expand_steps([{"op": "drop_columns", "name_contains": missing}], ["City"])
+
+    def test_warns_about_similar_columns_left_behind(self):
+        def warn(prompt, drop, columns):
+            return plan_warnings(prompt, [Step(op="drop_columns", column=drop)], columns)
+        self.assertIn("`Unnamed: 14`", warn("remove unnamed columns", "Unnamed: 13",
+                                            ["City", "Unnamed: 13", "Unnamed: 14"])[0])
+        self.assertEqual(warn("remove Order Date", "Order Date", ["Order Date", "Order ID"]), [])
 
     def test_ordering_text_is_refused_until_converted(self):
         df = pd.DataFrame({"x": ["$900", "$1,200", "$20"]})

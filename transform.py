@@ -48,7 +48,7 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
 
     name = step.column
     if name not in df.columns:
-        raise ValueError(f"Unknown column: {name}")
+        raise ValueError(f"There is no column named '{name}', so nothing was changed.")
     col = df[name]
     is_number = pd.api.types.is_numeric_dtype(col)
     is_date = pd.api.types.is_datetime64_any_dtype(col)
