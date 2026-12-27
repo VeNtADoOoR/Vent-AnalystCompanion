@@ -9,7 +9,7 @@ from convert import parse_date, parse_number
 from planner import (Plan, columns_containing, expand_steps, match_column, plan_schema,
                      plan_warnings)
 from process import load_data
-from transform import Step, apply_step, step_warnings
+from transform import Step, apply_step, resolve_step, step_warnings
 
 SAMPLE = Path(__file__).with_name("tobi.csv")
 
@@ -152,6 +152,40 @@ class ManualOperationTests(unittest.TestCase):
         self.assertIn("`Unnamed: 14`", warn("remove unnamed columns", "Unnamed: 13",
                                             ["City", "Unnamed: 13", "Unnamed: 14"])[0])
         self.assertEqual(warn("remove Order Date", "Order Date", ["Order Date", "Order ID"]), [])
+
+    def test_empty_columns_are_found_from_the_data(self):
+        df = pd.DataFrame({"Profit": [None, None], "Unnamed: 1": [" ", None], "Zero": [0, 0],
+                           "No": [False, False], "One": [None, "x"],
+                           "When": pd.to_datetime([None, None])})
+        step = Step(op="drop_empty_columns")
+        self.assertEqual([s.column for s in resolve_step(df, step)], ["Profit", "Unnamed: 1", "When"])
+        self.assertEqual(list(apply_step(df, step)), ["Zero", "No", "One"])
+        self.assertEqual(resolve_step(df[["Zero"]], step), [])
+
+    def test_only_fully_empty_rows_are_dropped(self):
+        df = pd.DataFrame({"a": ["x", None, " ", None], "b": [1, None, None, 2], "c": [None] * 4})
+        self.assertEqual(apply_step(df, Step(op="drop_empty_rows")).index.tolist(), [0, 3])
+
+    def test_fill_leaves_section_headings_alone(self):
+        df = pd.DataFrame({"Region": ["North", "a", "b", "South", "c"],
+                           "Kind": [None, "x", "y", " ", "x"], "Size": [None, 1, 2, None, 3],
+                           "Sales": [None, 10, None, None, 20]})
+        for method, expected in {"mean": 15, "forward": 10}.items():
+            with self.subTest(method=method):
+                step = Step(op="fill_missing", column="Sales", method=method)
+                new = apply_step(df, step)
+                self.assertEqual(new["Sales"].fillna(-1).tolist(), [-1, 10, expected, -1, 20])
+                self.assertIn("2 empty cells", step_warnings(df, new, step)[0])
+                self.assertIn("`North`, `South`", step_warnings(df, new, step)[0])
+
+    def test_fill_still_works_without_headings(self):
+        for df in (pd.DataFrame({"Name": ["a", "b"], "Age": [None, 4]}),
+                   pd.DataFrame({"ID": [1, 2, 3], "A": ["x", "y", None], "B": [1, 2, None],
+                                 "Age": [2, 2, None]})):
+            step = Step(op="fill_missing", column="Age", method="mean")
+            new = apply_step(df, step)
+            self.assertEqual(new["Age"].isna().sum(), 0)
+            self.assertEqual(step_warnings(df, new, step), [])
 
     def test_ordering_text_is_refused_until_converted(self):
         df = pd.DataFrame({"x": ["$900", "$1,200", "$20"]})

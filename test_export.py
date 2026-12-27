@@ -130,6 +130,33 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertEqual((len(ws.merged_cells.ranges), ws["A2"].comment.text), (1, "hi"))
 
+    def test_filled_cells_use_the_format_of_nearby_values(self):
+        def add(wb, ws):
+            for r, (value, fmt) in enumerate([(10, "$0.00"), (None, "General"), (30, "0.0%"),
+                                              (None, "General")], start=2):
+                ws.cell(r, 3).value, ws.cell(r, 3).number_format = value, fmt
+        _, ws, _ = clean(workbook(add), Step(op="fill_missing", column="Price", method="mean"))
+        self.assertEqual([ws.cell(r, 3).number_format for r in range(2, 6)],
+                         ["$0.00", "$0.00", "0.0%", "0.0%"])
+        self.assertEqual(ws["C3"].value, 20)
+
+    def test_filled_format_stays_within_its_section(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        for row in [["Name", "Kind", "Size", "Sales"], ["USA"], ["a", "x", 1, 10], ["b", "x", 2, 20],
+                    ["JAPAN"], ["c", "y", 3, None], ["d", "y", 4, None], ["e", "y", 5, 30]]:
+            ws.append(row)
+        ws["D3"].number_format = ws["D4"].number_format = "$0"
+        ws["D8"].number_format = "¥0"
+        out = BytesIO()
+        wb.save(out)
+        fill = Step(op="fill_missing", column="Sales", method="mean")
+        for extra in ([], [Step(op="sort", column="Size", ascending=False)]):
+            _, ws, _ = clean(out.getvalue(), fill, *extra)
+            found = {ws.cell(r, 1).value: ws.cell(r, 4) for r in range(2, 9)}
+            self.assertEqual([found[n].number_format for n in "cd"], ["¥0", "¥0"])
+            self.assertEqual([found["c"].value, found["USA"].value], [20, None])
+
     def test_falls_back_to_csv(self):
         self.assertIn("csv_only", inspect_workbook(b"not a workbook"))
         with patch("export.MAX_SHEET_BYTES", 10):

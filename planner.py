@@ -33,6 +33,8 @@ def plan_schema() -> dict:
                              "value": value}),
         step("drop_columns", column),
         step("drop_columns", {"name_contains": {"type": "string"}}),
+        step("drop_empty_columns", {}),
+        step("drop_empty_rows", {}),
         step("rename", {**column, "new_name": {"type": "string"}}),
         step("sort", {**column, "ascending": flag}),
         step("trim_text", column),
@@ -61,6 +63,9 @@ def make_plan(prompt: str, columns: dict) -> Plan:
         "To change several columns, use one step for each column. "
         "To drop a group of columns that share a word in their name, use a single drop_columns "
         "step with name_contains; to drop specific columns, use column. "
+        "You can't see the data, so never guess which columns or rows are empty: "
+        "drop_empty_columns finds and removes all columns without any data, and drop_empty_rows "
+        "all rows without any data. drop_missing removes rows with at least one missing value. "
         "Use the column names listed above. If the request names a column that is not listed, "
         "use that name as written, never a different column. "
         "Only include steps the request asks for, and only filter on values it mentions. "

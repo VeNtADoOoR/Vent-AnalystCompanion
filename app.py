@@ -1,7 +1,7 @@
 from pathlib import Path
 import streamlit as st
 from process import load_data, profile
-from transform import apply_step, step_warnings
+from transform import apply_step, resolve_step, step_warnings
 from planner import make_plan, plan_warnings
 from auto import run_auto
 from export import design_warnings, export_excel, inspect_workbook, track_columns
@@ -61,12 +61,17 @@ else:
             with st.spinner("Planning..."):
                 plan = make_plan(request, df.dtypes.astype(str).to_dict())
             result, warnings = df, plan_warnings(request, plan.steps, df.columns)
-            for step in plan.steps:
-                new = apply_step(result, step)
-                warnings += step_warnings(result, new, step)
-                result = new
-            if plan.steps:
-                state.pending = (plan.steps, result, warnings)
+            steps = []
+            for planned in plan.steps:
+                for step in resolve_step(result, planned):
+                    new = apply_step(result, step)
+                    warnings += step_warnings(result, new, step)
+                    result = new
+                    steps.append(step)
+            if steps:
+                state.pending = (steps, result, warnings)
+            elif plan.steps:
+                st.info("There are no fully empty columns, so nothing was changed.")
             else:
                 st.warning("I can't do that with the available operations.")
         except Exception as error:

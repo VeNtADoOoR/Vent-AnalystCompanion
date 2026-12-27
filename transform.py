@@ -7,7 +7,8 @@ from convert import is_ambiguous_date, parse_date, parse_number
 class Step(BaseModel):
     op: Literal["drop_duplicates", "drop_missing", "fill_missing", "convert_type",
                 "filter_rows", "drop_columns", "rename", "sort", "trim_text",
-                "replace_value", "cap_outliers", "one_hot"]
+                "replace_value", "cap_outliers", "one_hot",
+                "drop_empty_columns", "drop_empty_rows"]
     column: Optional[str] = None
     to: Optional[Literal["number", "date"]] = None
     day_first: Optional[bool] = None
@@ -37,7 +38,39 @@ def match_type(col, value):
     return as_text(value)
 
 
+def has_data(df: pd.DataFrame) -> pd.DataFrame:
+    """Mark the cells that hold something; text made only of spaces doesn't count."""
+    return df.apply(lambda col: col.notna() if pd.api.types.is_numeric_dtype(col)
+                    else col.notna() & col.astype("string").str.strip().ne("").fillna(False).astype(bool))
+
+
+def heading_rows(df: pd.DataFrame, name: str) -> pd.Series:
+    """Mark section headings among the rows where this column is missing.
+
+    A heading is a row whose only content is one piece of text, in a table where
+    rows normally have several values. It isn't a record, so it must not be filled.
+    """
+    headings = pd.Series(False, index=df.index)
+    empty = df[df[name].isna()]
+    if empty.empty or df.notna().sum(axis=1).median() < 3:
+        return headings
+    filled = has_data(empty)
+    single = empty[filled.sum(axis=1) == 1]
+    is_text = single.apply(lambda row: isinstance(row[filled.loc[row.name]].iloc[0], str), axis=1)
+    headings[single.index[is_text.astype(bool)] if len(single) else []] = True
+    return headings
+
+
+def resolve_step(df: pd.DataFrame, step: Step) -> list[Step]:
+    """Name the columns that "drop empty columns" removes, so the preview can list them."""
+    if step.op != "drop_empty_columns":
+        return [step]
+    filled = has_data(df).any()
+    return [Step(op="drop_columns", column=name) for name in df.columns if not filled[name]]
+
+
 def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
+    before = df
     df = df.copy()
 
     # these two can work on the whole table
@@ -45,6 +78,10 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
         return df.drop_duplicates()
     if step.op == "drop_missing" and step.column is None:
         return df.dropna()
+    if step.op == "drop_empty_columns":
+        return df.loc[:, has_data(df).any()]
+    if step.op == "drop_empty_rows":
+        return df[has_data(df).any(axis=1)]
 
     name = step.column
     if name not in df.columns:
@@ -73,6 +110,7 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
             df[name] = col.ffill()
         else:
             raise ValueError("No fill method given.")
+        df[name] = df[name].mask(heading_rows(before, name), col)
 
     elif step.op == "convert_type":
         if step.to == "number":
@@ -126,7 +164,16 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
 
 
 def step_warnings(before: pd.DataFrame, after: pd.DataFrame, step: Step) -> list[str]:
-    """Describe values a conversion lost or had to guess."""
+    """Describe values a conversion lost or had to guess, and rows a fill left alone."""
+    if step.op == "fill_missing":
+        headings = before[heading_rows(before, step.column)]
+        if headings.empty:
+            return []
+        names = [next(v for v in row if isinstance(v, str) and v.strip())
+                 for row in headings.head(3).itertuples(index=False)]
+        examples = ", ".join(f"`{name}`" for name in names)
+        return [f"{step.column}: {len(headings)} empty cells were not filled because their rows "
+                f"look like section headings, e.g. {examples}"]
     if step.op != "convert_type":
         return []
     old, new = before[step.column], after[step.column]

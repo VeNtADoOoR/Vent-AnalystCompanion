@@ -1,6 +1,7 @@
 """Write cleaned data back into a copy of the uploaded workbook, keeping its design."""
 import posixpath
 import re
+from bisect import bisect_left
 from copy import copy
 from io import BytesIO
 from xml.etree import ElementTree
@@ -8,8 +9,11 @@ from zipfile import ZipFile
 
 import openpyxl
 import pandas as pd
+from openpyxl.cell.cell import MergedCell
 from openpyxl.styles.numbers import is_date_format
 from openpyxl.utils import get_column_letter, range_boundaries
+
+from transform import heading_rows
 
 # Bigger sheets would take minutes and gigabytes of memory to rewrite.
 MAX_SHEET_BYTES = 50_000_000
@@ -137,6 +141,28 @@ def _write(cell, value):
         cell.number_format = "General"
 
 
+def _format_filled(ws, column, values, rows, original, position):
+    """Show newly filled numbers and dates like the nearest original value.
+
+    Only values under the same section heading count, because sections can use
+    different formats, such as one currency per country.
+    """
+    had_value = original.iloc[:, position].notna().tolist()
+    sections = heading_rows(original, original.columns[position]).cumsum().tolist()
+    known = {}   # section -> [(original row, format)], in original order
+    for r, row in sorted(enumerate(rows, start=2), key=lambda pair: pair[1]):
+        if had_value[row]:
+            known.setdefault(sections[row], []).append((row, ws.cell(r, column).number_format))
+    for r, (row, value) in enumerate(zip(rows, values), start=2):
+        near = known.get(sections[row])
+        if had_value[row] or not near or value is None or isinstance(value, str):
+            continue
+        cell = ws.cell(r, column)
+        if cell.number_format == "General" and not isinstance(cell, MergedCell):
+            i = bisect_left(near, (row,))
+            cell.number_format = min(near[max(i - 1, 0):i + 1], key=lambda k: abs(k[0] - row))[1]
+
+
 def _values(col):
     values = col.astype(object).where(col.notna(), None).tolist()
     if isinstance(col.dtype, pd.DatetimeTZDtype):
@@ -233,7 +259,7 @@ def export_excel(data: bytes, original: pd.DataFrame, df: pd.DataFrame, sources:
         values = [headers[c], *_values(df.iloc[:, c])]
         for r, (value, source_row) in enumerate(zip(values, source_rows), start=1):
             cell = ws.cell(r, c + 1)
-            if isinstance(cell, openpyxl.cell.cell.MergedCell):
+            if isinstance(cell, MergedCell):
                 continue
             if moved:
                 style = styles.get((source_row, looks[c] + 1))
@@ -241,6 +267,8 @@ def export_excel(data: bytes, original: pd.DataFrame, df: pd.DataFrame, sources:
                 if columns[c] is None and r > 1 and is_date_format(cell.number_format):
                     cell.number_format = "General"
             _write(cell, value)
+        if columns[c] is not None:
+            _format_filled(ws, c + 1, values[1:], rows, original, columns[c])
 
     _fit_tables(ws, width, height, same_columns, moved, old_width)
     output = BytesIO()
