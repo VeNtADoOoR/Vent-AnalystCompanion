@@ -2,21 +2,26 @@ from typing import Literal, Optional
 import pandas as pd
 from pydantic import BaseModel
 from convert import is_ambiguous_date, parse_date, parse_number
+from formula import calculate, used_columns
 
 
 class Step(BaseModel):
     op: Literal["drop_duplicates", "drop_missing", "fill_missing", "convert_type",
                 "filter_rows", "drop_columns", "rename", "sort", "trim_text",
                 "replace_value", "cap_outliers", "one_hot",
-                "drop_empty_columns", "drop_empty_rows"]
+                "drop_empty_columns", "drop_empty_rows", "calculate",
+                "remove_rows", "drop_headings"]
     column: Optional[str] = None
     to: Optional[Literal["number", "date"]] = None
     day_first: Optional[bool] = None
     method: Optional[Literal["mean", "median", "mode", "value", "forward"]] = None
+    group_by: Optional[list[str]] = None
     operator: Optional[Literal["==", "!=", ">", ">=", "<", "<="]] = None
     value: Optional[float | str] = None
     old_value: Optional[float | str] = None
     new_name: Optional[str] = None
+    formula: Optional[str] = None
+    only_missing: Optional[bool] = None
     ascending: Optional[bool] = None
 
 
@@ -32,7 +37,10 @@ def match_type(col, value):
     if value is None:
         raise ValueError("This step needs a value.")
     if pd.api.types.is_numeric_dtype(col):
-        return float(value)
+        try:
+            return float(value)
+        except ValueError:
+            raise ValueError(f"{col.name} holds numbers, but '{value}' is not a number.") from None
     if pd.api.types.is_datetime64_any_dtype(col):
         return pd.to_datetime(value)
     return as_text(value)
@@ -44,15 +52,18 @@ def has_data(df: pd.DataFrame) -> pd.DataFrame:
                     else col.notna() & col.astype("string").str.strip().ne("").fillna(False).astype(bool))
 
 
-def heading_rows(df: pd.DataFrame, name: str) -> pd.Series:
-    """Mark section headings among the rows where this column is missing.
+def heading_rows(df: pd.DataFrame, name: str | None = None) -> pd.Series:
+    """Mark section headings, only looking at rows where column `name` is missing if given.
 
     A heading is a row whose only content is one piece of text, in a table where
-    rows normally have several values. It isn't a record, so it must not be filled.
+    rows normally have several values. It isn't a record.
     """
     headings = pd.Series(False, index=df.index)
-    empty = df[df[name].isna()]
-    if empty.empty or df.notna().sum(axis=1).median() < 3:
+    empty = df if name is None else df[df[name].isna()]
+    counts = df.notna().sum(axis=1)
+    records = counts[counts >= 2]
+    # If most rows hold a single value, that's how the records look, not headings
+    if empty.empty or records.empty or records.median() < 3 or (counts == 1).sum() > len(records):
         return headings
     filled = has_data(empty)
     single = empty[filled.sum(axis=1) == 1]
@@ -61,8 +72,41 @@ def heading_rows(df: pd.DataFrame, name: str) -> pd.Series:
     return headings
 
 
+def group_fill(df: pd.DataFrame, step: Step) -> pd.Series:
+    """The value each row would be filled with, using only rows of the same group.
+
+    It is missing where the row has no group, or the group has no value to use.
+    """
+    for key in step.group_by:
+        if key not in df.columns:
+            raise ValueError(f"There is no column named '{key}' to group by, so nothing was changed.")
+        if key == step.column:
+            raise ValueError(f"{key} can't be filled using itself as the group.")
+    groups = df.groupby([df[key] for key in step.group_by])[step.column]
+    if step.method in ("mean", "median"):
+        return groups.transform(step.method)
+    if step.method == "mode":
+        return groups.transform(lambda values: None if values.mode().empty else values.mode().iloc[0])
+    if step.method == "forward":
+        return groups.ffill()
+    raise ValueError("Filling by group needs the mean, median, mode or forward method.")
+
+
+def heading_names(df: pd.DataFrame, limit: int) -> str:
+    names = [next(v for v in row if isinstance(v, str) and v.strip())
+             for row in df.head(limit).itertuples(index=False)]
+    return ", ".join(f"`{name}`" for name in names)
+
+
+# What to say when one of these operations finds nothing to remove
+NOTHING_FOUND = {"drop_empty_columns": "There are no fully empty columns, so nothing was changed.",
+                 "drop_headings": "There are no section heading rows, so nothing was changed."}
+
+
 def resolve_step(df: pd.DataFrame, step: Step) -> list[Step]:
-    """Name the columns that "drop empty columns" removes, so the preview can list them."""
+    """Turn a step into what it does to this data: nothing, itself, or one step per column."""
+    if step.op == "drop_headings":
+        return [step] if heading_rows(df).any() else []
     if step.op != "drop_empty_columns":
         return [step]
     filled = has_data(df).any()
@@ -82,6 +126,18 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
         return df.loc[:, has_data(df).any()]
     if step.op == "drop_empty_rows":
         return df[has_data(df).any(axis=1)]
+    if step.op == "drop_headings":
+        return df[~heading_rows(df)]
+    if step.op == "calculate":   # the column can be new
+        if not step.column or not step.formula:
+            raise ValueError("A calculation needs a column and a formula.")
+        result = calculate(df, step.formula)
+        if step.only_missing and step.column in df.columns:
+            if not pd.api.types.is_numeric_dtype(df[step.column]):
+                raise ValueError(f"{step.column} is not numeric. Convert it to a number first.")
+            result = df[step.column].fillna(result)
+        df[step.column] = result
+        return df
 
     name = step.column
     if name not in df.columns:
@@ -99,6 +155,9 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
         if step.method in ("mean", "median"):
             if not is_number:
                 raise ValueError(f"{name} is not numeric.")
+        if step.group_by:
+            df[name] = col.fillna(group_fill(before, step))
+        elif step.method in ("mean", "median"):
             df[name] = col.fillna(col.mean() if step.method == "mean" else col.median())
         elif step.method == "mode":
             if col.mode().empty:
@@ -122,7 +181,7 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
         else:
             raise ValueError("No target type given.")
 
-    elif step.op == "filter_rows":  # keeps the matching rows
+    elif step.op in ("filter_rows", "remove_rows"):  # keep or remove the matching rows
         checks = {"==": comparable.eq, "!=": comparable.ne, ">": comparable.gt,
                   ">=": comparable.ge, "<": comparable.lt, "<=": comparable.le}
         if step.operator not in checks:
@@ -130,7 +189,8 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
         if step.operator not in ("==", "!=") and not (is_number or is_date):
             raise ValueError(f"{name} is text. Convert it to a number or date before using "
                              f"{step.operator}.")
-        df = df[checks[step.operator](match_type(col, step.value))]
+        matches = checks[step.operator](match_type(col, step.value))
+        df = df[matches if step.op == "filter_rows" else ~matches]
 
     elif step.op == "drop_columns":
         df = df.drop(columns=name)
@@ -163,17 +223,60 @@ def apply_step(df: pd.DataFrame, step: Step) -> pd.DataFrame:
     return df
 
 
+def _unfilled_groups(before, after, step, is_heading) -> list[str]:
+    """Explain the cells a grouped fill had to leave empty."""
+    left = before.loc[after[step.column].isna() & ~is_heading, step.group_by]
+    no_group = left.isna().any(axis=1)
+    label = " and ".join(step.group_by)
+    warnings = []
+    if no_group.any():
+        warnings.append(f"{step.column}: {int(no_group.sum())} empty cells were not filled because "
+                        f"their {label} is missing")
+    if (~no_group).any():
+        names = left[~no_group].astype(str).agg(" / ".join, axis=1)
+        examples = ", ".join(f"`{name}`" for name in names.unique()[:3])
+        reason = ("there is no earlier value to copy" if step.method == "forward"
+                  else "there are no values to use")
+        warnings.append(f"{step.column}: {len(names)} empty cells were not filled because {reason} "
+                        f"for that {label}, e.g. {examples}")
+    return warnings
+
+
+def _calculation_warnings(before, after, step) -> list[str]:
+    name, warnings = step.column, []
+    if name in before.columns and not step.only_missing:
+        replaced = int((before[name].notna() & (before[name] != after[name])).sum())
+        if replaced:
+            warnings.append(f"{name}: {replaced} existing values would be replaced")
+    empty = after[name].isna()
+    no_input = before[used_columns(step.formula, before.columns)].isna().any(axis=1)
+    if (empty & no_input).any():
+        warnings.append(f"{name}: {int((empty & no_input).sum())} rows have no result because "
+                        "a value used in the formula is missing")
+    if (empty & ~no_input).any():
+        warnings.append(f"{name}: {int((empty & ~no_input).sum())} rows have no result because "
+                        "the formula divides by zero there")
+    return warnings
+
+
 def step_warnings(before: pd.DataFrame, after: pd.DataFrame, step: Step) -> list[str]:
     """Describe values a conversion lost or had to guess, and rows a fill left alone."""
     if step.op == "fill_missing":
-        headings = before[heading_rows(before, step.column)]
+        is_heading = heading_rows(before, step.column)
+        warnings = _unfilled_groups(before, after, step, is_heading) if step.group_by else []
+        headings = before[is_heading]
         if headings.empty:
-            return []
-        names = [next(v for v in row if isinstance(v, str) and v.strip())
-                 for row in headings.head(3).itertuples(index=False)]
-        examples = ", ".join(f"`{name}`" for name in names)
+            return warnings
+        examples = heading_names(headings, 3)
         return [f"{step.column}: {len(headings)} empty cells were not filled because their rows "
-                f"look like section headings, e.g. {examples}"]
+                f"look like section headings, e.g. {examples}", *warnings]
+    if step.op == "drop_headings":
+        headings = before[heading_rows(before)]
+        more = f" and {len(headings) - 20} more" if len(headings) > 20 else ""
+        return [f"{len(headings)} heading rows would be removed: {heading_names(headings, 20)}{more}. "
+                "If their text isn't in another column, that information is lost."]
+    if step.op == "calculate":
+        return _calculation_warnings(before, after, step)
     if step.op != "convert_type":
         return []
     old, new = before[step.column], after[step.column]

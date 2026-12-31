@@ -1,7 +1,7 @@
 from pathlib import Path
 import streamlit as st
-from process import load_data, profile
-from transform import apply_step, resolve_step, step_warnings
+from process import detect_header, load_data, profile, sheet_names
+from transform import NOTHING_FOUND, apply_step, resolve_step, step_warnings
 from planner import make_plan, plan_warnings
 from auto import run_auto
 from export import design_warnings, export_excel, inspect_workbook, track_columns
@@ -16,11 +16,44 @@ if file is None:
 state = st.session_state
 if state.get("file_id") != file.file_id:
     state.file_id = file.file_id
-    state.versions = [load_data(file, file.name)]
+    state.table = None
+    state.versions = []
+    try:
+        state.sheets = sheet_names(file, file.name)
+    except Exception as error:
+        state.file_id = None
+        st.error(f"This file could not be opened: {error}")
+        st.stop()
+
+# Changing the table starts over, so it's locked while there are changes to lose
+locked = len(state.versions) > 1
+locked_help = "Undo your changes to choose another table." if locked else None
+sheet = 0
+if len(state.sheets) > 1:
+    sheet = st.selectbox("Sheet", state.sheets, key=f"sheet-{file.file_id}",
+                         disabled=locked, help=locked_help)
+if state.get("guess_for") != (file.file_id, sheet):
+    state.header_guess = detect_header(file, file.name, sheet)
+    state.guess_for = (file.file_id, sheet)
+header = st.number_input("Row with the column names", min_value=1, value=state.header_guess,
+                         key=f"header-{file.file_id}-{sheet}", disabled=locked,
+                         help=locked_help or "Change this if the column names below look wrong.")
+
+if state.table != (sheet, header):
+    try:
+        table = load_data(file, file.name, sheet, header)
+    except Exception as error:
+        st.error(f"No table could be read from row {header}: {error}")
+        st.stop()
+    if table.columns.empty:
+        st.info("There is no data here. Choose another sheet or row.")
+        st.stop()
+    state.table = (sheet, header)
+    state.versions = [table]
     # For each version, the original name of every column, used to restore its design
     state.sources = [{c: c for c in state.versions[0].columns}]
     is_excel = file.name.lower().endswith(".xlsx")
-    state.design = inspect_workbook(file.getvalue()) if is_excel else None
+    state.design = inspect_workbook(file.getvalue(), sheet, header) if is_excel else None
     state.pending = None
     state.report = None
 df = state.versions[-1]
@@ -71,7 +104,8 @@ else:
             if steps:
                 state.pending = (steps, result, warnings)
             elif plan.steps:
-                st.info("There are no fully empty columns, so nothing was changed.")
+                for op in dict.fromkeys(step.op for step in plan.steps):
+                    st.info(NOTHING_FOUND[op])
             else:
                 st.warning("I can't do that with the available operations.")
         except Exception as error:
@@ -104,7 +138,7 @@ if len(state.versions) > 1:
     # The file is built on click, so large datasets don't slow the page down
     if design and "csv_only" not in design:
         upload = file.getvalue()
-        build = lambda: export_excel(upload, original, df, sources)
+        build = lambda: export_excel(upload, original, df, sources, sheet, header)
         name, mime = name + ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     else:
         build = lambda: df.to_csv(index=False).encode("utf-8-sig")

@@ -41,14 +41,15 @@ def workbook(extra=None):
     wb.save(out)
     return out.getvalue()
 
-def clean(data, *steps):
-    original = df = load_data(BytesIO(data), "a.xlsx")
+def clean(data, *steps, sheet=0, header=1):
+    original = df = load_data(BytesIO(data), "a.xlsx", sheet, header)
     for step in steps:
         df = apply_step(df, step)
     sources = track_columns({c: c for c in original.columns}, steps)
-    warnings = design_warnings(inspect_workbook(data), original, df, sources)
-    wb = openpyxl.load_workbook(BytesIO(export_excel(data, original, df, sources)))
-    return wb, wb.worksheets[0], warnings
+    warnings = design_warnings(inspect_workbook(data, sheet, header), original, df, sources)
+    wb = openpyxl.load_workbook(BytesIO(export_excel(data, original, df, sources,
+                                                      sheet, header)))
+    return wb, wb.worksheets[sheet] if isinstance(sheet, int) else wb[sheet], warnings
 
 DEDUPE = Step(op="drop_duplicates")
 
@@ -156,6 +157,49 @@ class ExportTests(unittest.TestCase):
             found = {ws.cell(r, 1).value: ws.cell(r, 4) for r in range(2, 9)}
             self.assertEqual([found[n].number_format for n in "cd"], ["¥0", "¥0"])
             self.assertEqual([found["c"].value, found["USA"].value], [20, None])
+
+    def test_title_above_the_table_is_untouched(self):
+        def add(wb, ws):
+            ws = wb["Notes"]
+            ws["A2"] = None
+            ws["A1"].hyperlink = "https://example.com"
+            ws.merge_cells("A1:E1")
+            ws["E2"] = "far note"
+            ws.row_dimensions[1].height = 50
+            for r, row in enumerate([["ID", "Junk", "Town"], [1, None, "b"], [1, None, "b"],
+                                     [2, None, "a"]], start=4):
+                for c, value in enumerate(row, start=1):
+                    ws.cell(r, c, value)
+            ws["C7"].fill = PatternFill("solid", fgColor=COLORS[0])
+            ws.row_dimensions[7].height = 40
+            ws.add_table(Table(displayName="T", ref="A4:C7"))
+        wb, ws, warnings = clean(workbook(add), DEDUPE, Step(op="drop_columns", column="Junk"),
+                                 Step(op="sort", column="Town"), sheet="Notes", header=4)
+        self.assertEqual([[c.value for c in row] for row in ws["A4:C7"]],
+                         [["ID", "Town", None], [2, "a", None], [1, "b", None], [None] * 3])
+        self.assertEqual((ws["A1"].value, ws["A1"].font.sz, ws["E2"].value), ("keep me", 30, "far note"))
+        self.assertEqual([str(r) for r in ws.merged_cells.ranges], ["A1:E1"])
+        self.assertEqual(ws["A1"].hyperlink.target, "https://example.com")
+        self.assertEqual((ws["B5"].fill.fgColor.rgb, ws.row_dimensions[5].height,
+                          ws.row_dimensions[1].height), (COLORS[0], 40, 50))
+        self.assertEqual(ws.tables["T"].ref, "A4:B6")
+        self.assertFalse(any("merged" in w or "tables" in w for w in warnings))
+        self.assertEqual(wb["Data"]["A2"].value, "Fes")
+
+    def test_calculated_columns_use_the_right_format(self):
+        def add(wb, ws):
+            for r in range(2, 6):
+                ws.cell(r, 3).value, ws.cell(r, 3).number_format = r * 10, "$0.00" if r < 4 else "€0"
+        def calc(column, formula):
+            return Step(op="calculate", column=column, formula=formula)
+        _, ws, _ = clean(workbook(add), calc("Double", "[Price] + [Price]"), calc("Ratio", "[Price] / [Double]"),
+                         Step(op="rename", column="Double", new_name="Twice"), calc("Tax", "[Twice] * 0.2"),
+                         Step(op="sort", column="Price", ascending=False))
+        self.assertEqual([c.value for c in ws[1]][4:], ["Twice", "Ratio", "Tax"])
+        for column, expected in ((5, ["€0", "€0", "$0.00", "$0.00"]), (6, ["General"] * 4),
+                                 (7, ["€0", "€0", "$0.00", "$0.00"])):
+            self.assertEqual([ws.cell(r, column).number_format for r in range(2, 6)], expected)
+        self.assertEqual((ws["E2"].value, ws["E1"].font.sz), (100, 20))
 
     def test_falls_back_to_csv(self):
         self.assertIn("csv_only", inspect_workbook(b"not a workbook"))

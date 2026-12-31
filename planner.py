@@ -15,6 +15,7 @@ def plan_schema() -> dict:
     column = {"column": {"type": "string"}}
     value = {"type": ["number", "string"]}
     flag = {"type": "boolean"}
+    condition = {"operator": {"enum": ["==", "!=", ">", ">=", "<", "<="]}, "value": value}
 
     def step(op, fields, optional=()):
         return {"type": "object", "properties": {"op": {"const": op}, **fields},
@@ -26,15 +27,21 @@ def plan_schema() -> dict:
         step("drop_missing", column, optional=["column"]),
         step("fill_missing", {**column, "method": {"enum": ["mean", "median", "mode", "forward"]}}),
         step("fill_missing", {**column, "method": {"const": "value"}, "value": value}),
+        step("fill_missing", {**column, "method": {"enum": ["mean", "median", "mode", "forward"]},
+                              "group_by": {"type": "array", "items": {"type": "string"},
+                                           "minItems": 1}}),
         step("convert_type", {**column, "to": {"const": "number"}}),
         step("convert_type", {**column, "to": {"const": "date"}, "day_first": flag},
              optional=["day_first"]),
-        step("filter_rows", {**column, "operator": {"enum": ["==", "!=", ">", ">=", "<", "<="]},
-                             "value": value}),
+        step("filter_rows", {**column, **condition}),
+        step("remove_rows", {**column, **condition}),
         step("drop_columns", column),
         step("drop_columns", {"name_contains": {"type": "string"}}),
         step("drop_empty_columns", {}),
         step("drop_empty_rows", {}),
+        step("drop_headings", {}),
+        step("calculate", {**column, "formula": {"type": "string"}, "only_missing": flag},
+             optional=["only_missing"]),
         step("rename", {**column, "new_name": {"type": "string"}}),
         step("sort", {**column, "ascending": flag}),
         step("trim_text", column),
@@ -51,7 +58,8 @@ def make_plan(prompt: str, columns: dict) -> Plan:
         "You plan data cleaning. Reply with JSON only, matching this schema: "
         f"{json.dumps(schema)} "
         f"Columns and types: {json.dumps(columns)} "
-        "filter_rows KEEPS matching rows, so to remove rows use the opposite condition. "
+        "filter_rows keeps only the rows that match the condition; remove_rows deletes them. "
+        "Write the condition exactly as the request states it, never reversed. "
         'convert_type needs to="number" or to="date". Currency symbols and thousands '
         "separators are handled. For dates, set day_first only if the user states the order. "
         "If the request is not supported, return an empty steps list. "
@@ -60,19 +68,29 @@ def make_plan(prompt: str, columns: dict) -> Plan:
         "rename only changes a column's title. "
         "cap_outliers limits extreme numbers. "
         "fill_missing with method value needs value; forward copies the row above. "
+        "calculate sets a column, new or existing, from a formula with + - * / ( ), numbers and "
+        "column names in square brackets; never put a formula in value. Set only_missing to true "
+        "only if the request says to fill just the missing or empty cells. "
+        "Add group_by, a list of columns, only when the request asks to fill per, by, or for each "
+        "group; otherwise leave it out. "
         "To change several columns, use one step for each column. "
         "To drop a group of columns that share a word in their name, use a single drop_columns "
         "step with name_contains; to drop specific columns, use column. "
         "You can't see the data, so never guess which columns or rows are empty: "
         "drop_empty_columns finds and removes all columns without any data, and drop_empty_rows "
-        "all rows without any data. drop_missing removes rows with at least one missing value. "
+        "all rows without any data. drop_headings finds and removes section heading rows, which hold "
+        "only a title or group name between the records. drop_missing removes rows with at least one missing value. "
         "Use the column names listed above. If the request names a column that is not listed, "
         "use that name as written, never a different column. "
         "Only include steps the request asks for, and only filter on values it mentions. "
         'Example: "Change red to blue in color" gives {"steps": [{"op": "replace_value", '
         '"column": "color", "old_value": "red", "value": "blue"}]}. '
-        'Example: "Remove rows with color red" gives {"steps": [{"op": "filter_rows", '
-        '"column": "color", "operator": "!=", "value": "red"}]}. '
+        'Example: "Remove rows with color red" gives {"steps": [{"op": "remove_rows", '
+        '"column": "color", "operator": "==", "value": "red"}]}. '
+        'Example: "Fill missing size with the average of each color" gives {"steps": [{"op": '
+        '"fill_missing", "column": "size", "method": "mean", "group_by": ["color"]}]}. '
+        'Example: "Fill the area column with : width x height" gives {"steps": [{"op": '
+        '"calculate", "column": "area", "formula": "[width] * [height]"}]}. '
         'Example: "Remove all the columns named temp" gives {"steps": [{"op": "drop_columns", '
         '"name_contains": "temp"}]}. '
     )
@@ -91,6 +109,8 @@ def make_plan(prompt: str, columns: dict) -> Plan:
     plan = Plan(steps=steps)
     for step in plan.steps:
         step.column = match_column(step.column, columns)
+        if step.group_by:
+            step.group_by = [match_column(name, columns) for name in step.group_by]
     return plan
 
 def expand_steps(steps: list[dict], columns) -> list[dict]:

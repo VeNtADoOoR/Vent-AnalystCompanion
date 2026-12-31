@@ -9,7 +9,7 @@ from convert import parse_date, parse_number
 from planner import (Plan, columns_containing, expand_steps, match_column, plan_schema,
                      plan_warnings)
 from process import load_data
-from transform import Step, apply_step, resolve_step, step_warnings
+from transform import NOTHING_FOUND, Step, apply_step, resolve_step, step_warnings
 
 SAMPLE = Path(__file__).with_name("tobi.csv")
 
@@ -186,6 +186,128 @@ class ManualOperationTests(unittest.TestCase):
             new = apply_step(df, step)
             self.assertEqual(new["Age"].isna().sum(), 0)
             self.assertEqual(step_warnings(df, new, step), [])
+
+    def fill_by(self, df, column, method, *groups):
+        step = Step(op="fill_missing", column=column, method=method, group_by=list(groups))
+        new = apply_step(df, step)
+        return new[column], step_warnings(df, new, step)
+
+    def test_fill_by_group(self):
+        df = pd.DataFrame({"team": ["a", "a", "b", "a", "b", "b"], "day": [1, 1, 1, 2, 2, 2],
+                           "score": [10, None, 100, 30, None, 300],
+                           "tag": ["x", None, "y", "x", None, "y"]})
+        for method, expected in {"mean": [20, 200], "median": [20, 200], "forward": [10, 100]}.items():
+            with self.subTest(method=method):
+                filled, warnings = self.fill_by(df, "score", method, "team")
+                self.assertEqual(filled.tolist(), [10, expected[0], 100, 30, expected[1], 300])
+                self.assertEqual(warnings, [])
+        self.assertEqual(self.fill_by(df, "tag", "mode", "team")[0].tolist(), list("xxyxyy"))
+        self.assertEqual(self.fill_by(df, "score", "mean", "team", "day")[0].tolist(),
+                         [10, 10, 100, 30, 300, 300])
+
+    def test_groups_without_values_stay_empty_and_warn(self):
+        df = pd.DataFrame({"team": ["a", "a", "b", None], "score": [10, None, None, None],
+                           "tag": ["x", None, None, None]})
+        for column, method, value in [("score", "mean", 10), ("tag", "mode", "x"),
+                                      ("score", "forward", 10)]:
+            with self.subTest(method=method):
+                filled, warnings = self.fill_by(df, column, method, "team")
+                self.assertEqual(filled[1], value)
+                self.assertEqual(filled.isna().tolist(), [False, False, True, True])
+                self.assertIn("1 empty cells were not filled because their team is missing", warnings[0])
+                self.assertIn("e.g. `b`", warnings[1])
+
+    def test_fill_by_group_leaves_headings_alone(self):
+        df = pd.DataFrame({"Region": ["North", "a", "b"], "Kind": [None, "x", "x"],
+                           "Size": [None, 1, 2], "Sales": [None, 10, None]})
+        filled, warnings = self.fill_by(df, "Sales", "mean", "Kind")
+        self.assertEqual(filled.fillna(-1).tolist(), [-1, 10, 10])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("section headings", warnings[0])
+
+    def test_bad_group_is_refused(self):
+        df = pd.DataFrame({"team": ["a"], "score": [None]}).astype({"score": float})
+        for group, message in (("squad", "no column named 'squad'"), ("score", "using itself")):
+            with self.assertRaisesRegex(ValueError, message):
+                self.fill_by(df, "score", "mean", group)
+
+    def calculate(self, df, column, formula, **options):
+        step = Step(op="calculate", column=column, formula=formula, **options)
+        new = apply_step(df, step)
+        return new[column].fillna(-999).tolist(), step_warnings(df, new, step)
+
+    def test_formulas(self):
+        df = pd.DataFrame({"Unit Price": [10.0, 20.0], "Price": [1, 2], "A-B": [3, 4], "2023": [5, 6]})
+        for formula, expected in {
+            "[Unit Price] - [Price]": [9, 18], "unit price - price": [9, 18],
+            "([Unit Price] + 2) * 1.5": [18, 33], "-[Price] / 2": [-0.5, -1],
+            "[A-B] × [2023]": [15, 24], "A-B - 1": [2, 3], "2023 + [Price]": [2024, 2025], "7": [7, 7],
+        }.items():
+            with self.subTest(formula=formula):
+                self.assertEqual(self.calculate(df, "New", formula), (expected, []))
+
+    def test_bad_formulas_are_refused(self):
+        df = pd.DataFrame({"a": [1], "t": ["x"]})
+        for formula, message in {
+            "[b] + 1": "no column named 'b'", "b + 1": "no column named 'b'", "[t] + 1": "t is not numeric",
+            "[a] ** 9": "can only use", "__import__('os').getcwd()": "can only use", "a.real": "can only use",
+            "[a] +": "could not be understood", "": "needs a column", "1/0": "divides by zero",
+        }.items():
+            with self.subTest(formula=formula), self.assertRaisesRegex(ValueError, message):
+                self.calculate(df, "x", formula)
+
+    def test_calculation_warnings(self):
+        df = pd.DataFrame({"a": [6, None, 6, 6], "b": [2, 2, 0, 3], "x": [1, None, None, 2]})
+        result, warnings = self.calculate(df, "x", "[a] / [b]")
+        self.assertEqual(result, [3, -999, -999, 2])
+        self.assertEqual(len(warnings), 3)
+        for text, warning in zip(["1 existing", "1 rows have no result because a value", "divides by zero"],
+                                 warnings):
+            self.assertIn(text, warning)
+        self.assertEqual(self.calculate(df, "x", "[b] * 10", only_missing=True), ([1, 20, 0, 2], []))
+
+    def test_text_in_a_number_column_is_explained(self):
+        with self.assertRaisesRegex(ValueError, "'abc' is not a number"):
+            apply_step(pd.DataFrame({"x": [1.0, None]}),
+                       Step(op="fill_missing", column="x", method="value", value="abc"))
+
+    def test_remove_rows_is_the_exact_opposite_of_keeping(self):
+        values = [-1, 0, 5, 9, None]
+        for operator, value, left in [("==", 0, [-1, 5, 9, None]), ("<", 5, [5, 9, None]),
+                                      (">", 5, [-1, 0, 5, None]), ("!=", 5, [5])]:
+            with self.subTest(operator=operator):
+                df = pd.DataFrame({"x": values})
+                kept = apply_step(df, Step(op="remove_rows", column="x", operator=operator, value=value))
+                self.assertEqual([None if pd.isna(v) else v for v in kept["x"]], left)
+        with self.assertRaisesRegex(ValueError, "Convert it"):
+            self.run_step(["$5"], op="remove_rows", operator=">", value=1)
+
+    def test_headings_are_removed(self):
+        df = pd.DataFrame({"Item": ["Fruit", "apple", None, None, "Tools", "saw", "Total", None],
+                           "Kind": [None, "red", "green", None, " ", None, None, None],
+                           "Size": [None, 1, 2, 7, None, 3, None, None],
+                           "Price": [None, 5, 6, None, None, 9, 20, None]})
+        step = Step(op="drop_headings")
+        new = apply_step(df, step)
+        # A lone number, a total, a record with gaps and an empty row aren't headings
+        self.assertEqual(new.index.tolist(), [1, 2, 3, 5, 6, 7])
+        self.assertIn("2 heading rows would be removed: `Fruit`, `Tools`.", step_warnings(df, new, step)[0])
+        self.assertEqual(resolve_step(df, step), [step])
+        self.assertEqual(resolve_step(new, step), [])
+        self.assertIn(step.op, NOTHING_FOUND)
+
+    def test_headings_of_short_sections_are_found(self):
+        df = pd.DataFrame([["A", None, None], ["x", 1, 2], [None] * 3, ["B", None, None], ["y", 3, 4]])
+        self.assertEqual(apply_step(df, Step(op="drop_headings")).index.tolist(), [1, 2, 4])
+
+    def test_mostly_incomplete_records_are_kept(self):
+        df = pd.DataFrame({"Name": list("abcde"), "Age": [1, None, None, None, None],
+                           "City": ["x", None, None, None, None]})
+        self.assertEqual(resolve_step(df, Step(op="drop_headings")), [])
+
+    def test_narrow_tables_have_no_headings(self):
+        df = pd.DataFrame({"Name": ["a", "b"], "Age": [None, 4]})
+        self.assertEqual(resolve_step(df, Step(op="drop_headings")), [])
 
     def test_ordering_text_is_refused_until_converted(self):
         df = pd.DataFrame({"x": ["$900", "$1,200", "$20"]})
