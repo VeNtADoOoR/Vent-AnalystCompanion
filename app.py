@@ -1,9 +1,12 @@
+import re
 from pathlib import Path
 import streamlit as st
 from process import detect_header, load_data, profile, sheet_names
 from transform import NOTHING_FOUND, apply_step, resolve_step, step_warnings
 from planner import make_plan, plan_warnings
 from auto import run_auto
+from analysis import describe_columns, report_file, run_analysis
+from analyst import plan_analysis
 from export import design_warnings, export_excel, inspect_workbook, track_columns
 
 st.title("VENT ANALYST COMPANION", text_alignment="center")
@@ -18,6 +21,8 @@ if state.get("file_id") != file.file_id:
     state.file_id = file.file_id
     state.table = None
     state.versions = []
+    state.proposal = None   # the analysis waiting for approval
+    state.approved = []     # the analyses in the report
     try:
         state.sheets = sheet_names(file, file.name)
     except Exception as error:
@@ -25,9 +30,9 @@ if state.get("file_id") != file.file_id:
         st.error(f"This file could not be opened: {error}")
         st.stop()
 
-# Changing the table starts over, so it's locked while there are changes to lose
-locked = len(state.versions) > 1
-locked_help = "Undo your changes to choose another table." if locked else None
+# Changing the table starts over, so it's locked while there is work to lose
+locked = len(state.versions) > 1 or bool(state.approved)
+locked_help = "Undo your changes and empty your report to choose another table." if locked else None
 sheet = 0
 if len(state.sheets) > 1:
     sheet = st.selectbox("Sheet", state.sheets, key=f"sheet-{file.file_id}",
@@ -56,6 +61,7 @@ if state.table != (sheet, header):
     state.design = inspect_workbook(file.getvalue(), sheet, header) if is_excel else None
     state.pending = None
     state.report = None
+    state.proposal = None
 df = state.versions[-1]
 
 st.subheader("Preview")
@@ -150,3 +156,62 @@ if len(state.versions) > 1:
         if lost:
             st.warning("Some of the design may change in the download:\n"
                        + "\n".join(f"- {line}" for line in lost))
+
+
+def plain(text: str) -> str:
+    """Show names from the data as they are, not as Markdown."""
+    return re.sub(r"([\\`*_$\[\]~#:<>])", r"\\\1", text)
+
+
+def show_result(result):
+    for finding in result.findings:
+        st.write(f"- {plain(finding)}")
+    st.dataframe(result.table, hide_index=True)
+    for note in result.notes:
+        st.warning(plain(note) + ".")
+    with st.expander("How this was worked out"):
+        for step in result.steps:
+            st.write(f"- {plain(step)}")
+
+
+st.subheader("Ask a question about your data")
+question = st.text_input("What do you want to know?",
+                         placeholder="How much did prices increase over the year?")
+if st.button("Analyse") and question:
+    state.proposal = None
+    try:
+        with st.spinner("Analysing..."):
+            plan = plan_analysis(question, describe_columns(df))
+            state.proposal = (run_analysis(df, plan), df)
+    except Exception as error:
+        st.error(f"Something went wrong: {error}")
+
+# A result is only offered for the data it was worked out from
+if state.proposal and state.proposal[1] is df:
+    result, _ = state.proposal
+    st.markdown(f"#### {plain(result.title)}")
+    show_result(result)
+    approve, reject = st.columns(2)
+    if approve.button("Approve and add to report"):
+        state.approved.append(state.proposal)
+        state.proposal = None
+        st.rerun()
+    if reject.button("Reject"):
+        state.proposal = None
+        st.rerun()
+
+if state.approved:
+    st.subheader("Your report")
+    for i, (result, data) in enumerate(state.approved):
+        with st.expander(plain(f"{i + 1}. {result.title}")):
+            if data is not df:
+                st.warning("The data has changed since this was approved. Ask again to update it.")
+            show_result(result)
+            if st.button("Remove from report", key=f"remove-{i}"):
+                state.approved.pop(i)
+                st.rerun()
+    results = [result for result, _ in state.approved]
+    st.download_button("Download report", data=lambda: report_file(results),
+                       file_name=f"{Path(file.name).stem}_report.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       on_click="ignore")
